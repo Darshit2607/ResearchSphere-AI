@@ -96,16 +96,15 @@ export default function ChatWorkspace({
   const [pick, setPick] = useState(false)
   const [source, setSource] = useState<Source>()
   const [failed, setFailed] = useState('')
-  const controller = useRef<AbortController | null>(null)
+  const active = useRef<{ controller: AbortController; token: string; question: string } | null>(null)
+  const stopped = useRef<string | null>(null)
   const identity = useRef(id)
   const latest = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
-  const mounted = useRef(true)
   useEffect(() => {
-    mounted.current = true
     return () => {
-      mounted.current = false
-      controller.current?.abort()
+      active.current?.controller.abort()
+      active.current = null
     }
   }, [])
   useEffect(() => {
@@ -133,11 +132,25 @@ export default function ChatWorkspace({
   }, [messages, pending, status])
   const ready = (docs.data || []).filter((d) => d.status === 'Ready')
   const selected = ready.filter((d) => scope === null || scope.includes(d.id))
+  function stop() {
+    const turn = active.current
+    if (!turn) return
+    active.current = null
+    stopped.current = turn.token
+    turn.controller.abort()
+    setPending('')
+    setStatus('')
+    setDraft((current) => current || turn.question)
+    composer.current?.focus()
+    notify('Response stopped.')
+  }
+
   async function ask() {
     const question = draft.trim()
-    if (!question || controller.current || !selected.length) return
+    if (!question || active.current || !selected.length || loading || loadError) return
     const abort = new AbortController()
-    controller.current = abort
+    const turn = { controller: abort, token: crypto.randomUUID(), question }
+    active.current = turn
     setFailed('')
     setPending(question)
     setStatus('Opening conversation')
@@ -149,6 +162,7 @@ export default function ChatWorkspace({
           {},
           { signal: abort.signal },
         )
+        if (active.current !== turn) return
         identity.current = r.data.id
         changed()
       }
@@ -162,9 +176,12 @@ export default function ChatWorkspace({
         question,
         selectedIds,
         abort.signal,
-        setStatus,
+        (label) => { if (active.current === turn) setStatus(label) },
+        turn.token,
+        stopped.current,
       )
-      if (!mounted.current) return
+      if (active.current !== turn) return
+      stopped.current = null
       setMessages((prev) => [
         ...prev,
         {
@@ -179,14 +196,13 @@ export default function ChatWorkspace({
       changed()
       if (!id) nav('/chat/' + identity.current, { replace: true })
     } catch (e) {
-      if (mounted.current) {
-        setDraft(question)
-        if (!abort.signal.aborted) setFailed(errorText(e))
-        else notify('Response stopped.')
+      if (active.current === turn) {
+        setDraft((current) => current || question)
+        setFailed(errorText(e))
       }
     } finally {
-      controller.current = null
-      if (mounted.current) {
+      if (active.current === turn) {
+        active.current = null
         setStatus('')
         setPending('')
       }
@@ -368,7 +384,7 @@ export default function ChatWorkspace({
               className="send"
               type="button"
               aria-label="Stop generation"
-              onClick={() => controller.current?.abort()}
+              onClick={(e) => { e.preventDefault(); stop() }}
             >
               <Square size={15} />
             </button>

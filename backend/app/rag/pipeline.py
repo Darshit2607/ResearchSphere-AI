@@ -137,12 +137,16 @@ def validate_answer(text: str, chunks: list[Chunk]) -> tuple[str, list[Source]]:
     return text, sources
 
 
-async def answer(question: str, history: list[dict], document_ids: list[str], progress):
+async def retrieve_evidence(question: str, history: list[dict], document_ids: list[str], progress):
     if not document_ids:
-        return INSUFFICIENT, []
+        return question, []
     await progress("Searching your documents")
     query = await rewrite(question, history)
     hits = await asyncio.to_thread(vectors.retrieve, query, document_ids)
+    return query, hits
+
+
+async def answer_from_evidence(question: str, query: str, hits: list[Chunk], progress):
     if not hits:
         return INSUFFICIENT, []
     await progress("Reading sources and composing an answer")

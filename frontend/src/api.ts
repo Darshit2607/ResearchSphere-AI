@@ -72,8 +72,12 @@ export async function streamAnswer(
   document_ids: string[] | null,
   signal: AbortSignal,
   progress: (text: string) => void,
+  turnId: string,
+  replaces: string | null,
 ) {
-  const response = await fetch('/api/conversations/' + id + '/stream', {
+  const params = new URLSearchParams({ turn_id: turnId })
+  if (replaces) params.set('replaces', replaces)
+  const response = await fetch('/api/conversations/' + id + '/stream?' + params, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question, document_ids }),

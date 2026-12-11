@@ -1,6 +1,6 @@
 import asyncio
 import json
-from contextlib import suppress
+from uuid import UUID
 
 from fastapi import APIRouter, File, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -157,7 +157,7 @@ def begin(identity, data):
     if identity in chat.active:
         raise Problem(409, "An answer is already in progress.")
     prepared = chat.prepare(identity, data)
-    chat.active.add(identity)
+    chat.active[identity] = None
     return prepared
 
 
@@ -171,11 +171,38 @@ async def send(identity: str, data: Question):
     try:
         return await chat.run(identity, data, history, ids, ignore_progress)
     finally:
-        chat.active.discard(identity)
+        del chat.active[identity]
+
+
+class ChatStreamResponse(StreamingResponse):
+    def __init__(self, events, identity: str, turn: chat.StreamingTurn):
+        super().__init__(
+            events,
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+        self.identity = identity
+        self.turn = turn
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A failed/cancelled ASGI send can leave the body iterator suspended at yield.
+            await self.turn.stop(self.identity)
 
 
 @router.post("/conversations/{identity}/stream")
-async def stream(identity: str, data: Question, request: Request):
+async def stream(
+    identity: str,
+    data: Question,
+    request: Request,
+    turn_id: UUID | None = None,
+    replaces: UUID | None = None,
+):
+    previous = chat.active.get(identity)
+    if replaces is not None and previous is not None and previous.token == replaces:
+        await previous.stop(identity)
     history, ids = begin(identity, data)
     queue = asyncio.Queue()
 
@@ -198,34 +225,23 @@ async def stream(identity: str, data: Question, request: Request):
                     else "Unable to complete this answer.",
                 )
             )
-        finally:
-            await queue.put(None)
 
     async def events():
-        task = asyncio.create_task(produce())
-        try:
-            yield json.dumps(dict(type="status", text="Preparing conversation")) + "\n"
-            # Poll the disconnect flag even while the provider is silent. Some
-            # ASGI servers only notice disconnects on the next response write.
-            while not await request.is_disconnected():
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=0.25)
-                except TimeoutError:
-                    continue
-                if event is None:
-                    break
-                yield json.dumps(event) + "\n"
-        finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            chat.active.discard(identity)
+        yield json.dumps(dict(type="status", text="Preparing conversation")) + "\n"
+        while not await request.is_disconnected():
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=0.25)
+            except TimeoutError:
+                continue
+            if event is None:
+                break
+            yield json.dumps(event) + "\n"
 
-    return StreamingResponse(
-        events(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-    )
+    task = asyncio.create_task(produce())
+    task.add_done_callback(lambda _: queue.put_nowait(None))
+    turn = chat.StreamingTurn(turn_id, task)
+    chat.active[identity] = turn
+    return ChatStreamResponse(events(), identity, turn)
 
 
 @router.get("/dashboard")

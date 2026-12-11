@@ -1,14 +1,36 @@
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass
+from uuid import UUID
+
 from sqlalchemy import select
 
+from app.agents.workflow import answer
 from app.core.config import settings
 from app.core.errors import Problem
 from app.db import transaction, utcnow
 from app.models import Citation, Conversation, Document, Message
-from app.rag.pipeline import answer
 from app.schemas import MessageView, Question
 
-# Single-worker local application. A reservation prevents overlapping turns in one chat.
-active: set[str] = set()
+
+@dataclass
+class StreamingTurn:
+    token: UUID | None
+    task: asyncio.Task
+
+    async def stop(self, identity: str):
+        if not self.task.cancelling():
+            self.task.cancel()
+        try:
+            with suppress(asyncio.CancelledError):
+                await self.task
+        finally:
+            if active.get(identity) is self:
+                del active[identity]
+
+
+# Non-streaming turns also reserve the conversation, but cannot be replaced.
+active: dict[str, StreamingTurn | None] = {}
 
 
 def require_conversation(session, identity: str) -> Conversation:
