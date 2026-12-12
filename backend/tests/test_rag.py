@@ -1,6 +1,6 @@
 import asyncio
-import json
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -111,6 +111,48 @@ def test_answer_prompt_distinguishes_a_contradicted_premise_from_missing_evidenc
     assert system.content.endswith(pipeline.INSUFFICIENT)
 
 
+@pytest.mark.parametrize("answer", [
+    "study_a.pdf: 120 students [1].\nstudy_b.pdf: 200 students.",
+    "study_a.pdf: 120 students [1]. study_b.pdf: 200 students.",
+    "study_a.pdf: 120 students.\nstudy_b.pdf: 200 students.\n[1][2]",
+    "study_a.pdf: 120 students [2].\nstudy_b.pdf: 200 students [1].",
+    "study_a.pdf: 120 students [1].",
+])
+def test_each_study_requires_local_citations_from_both_documents(answer):
+    chunks = [
+        Chunk(doc, f"{count} students", dict(document_id=doc, name=f"study_{doc}.pdf", page=1))
+        for doc, count in [("a", 120), ("b", 200)]
+    ]
+    assert pipeline.validate_answer(answer, chunks, per_document=True) == (pipeline.INSUFFICIENT, [])
+
+
+def test_repeated_uncited_claim_abstains_without_attaching_a_reference(monkeypatch):
+    chunks = [
+        Chunk(doc, f"{count} students", dict(document_id=doc, name=f"study_{doc}.pdf", page=1))
+        for doc, count in [("a", 120), ("b", 200)]
+    ]
+    generate = AsyncMock(return_value="- study_a.pdf: 120 students [1].\n- study_b.pdf: 200 students.")
+    monkeypatch.setattr(pipeline, "generate", generate)
+    question = "How many students participated in each study?"
+    result = asyncio.run(pipeline.answer_from_evidence(question, question, chunks, AsyncMock()))
+    assert generate.await_count == 2 and result == (pipeline.INSUFFICIENT, [])
+
+
+def test_partial_rewrite_uses_original_only_when_document_coverage_improves(monkeypatch):
+    question = "How many students participated in each study?"
+    rewritten = "What were their sample sizes?"
+    history = [{"role": "user", "content": "Compare the studies."}]
+    a, b = [Chunk(doc, doc, dict(document_id=doc, name=doc, page=1)) for doc in ("A", "B")]
+    monkeypatch.setattr(pipeline, "rewrite", AsyncMock(return_value=rewritten))
+    for original_hits, expected in [([a, b], (question, [a, b])), ([], (rewritten, [a]))]:
+        def search(query, ids):
+            assert ids == ["A", "B"]
+            return [a] if query == rewritten else original_hits
+
+        monkeypatch.setattr(pipeline.vectors, "retrieve", search)
+        assert asyncio.run(pipeline.retrieve_evidence(question, history, ["A", "B"], AsyncMock())) == expected
+
+
 @pytest.mark.skipif(os.getenv("RUN_LIVE_RAG_TESTS") != "1", reason="Opt-in Groq prompt checks")
 @pytest.mark.parametrize(
     ("question", "expected"),
@@ -123,14 +165,13 @@ def test_answer_prompt_distinguishes_a_contradicted_premise_from_missing_evidenc
 def test_live_answer_grounding_and_units(question, expected):
     excerpt = "Test scores increased by 18 percentage points. The satisfaction rate was 85%."
     chunk = Chunk("study:0", excerpt, dict(document_id="study", name="study.pdf", page=1))
-    sources = [dict(ref=1, filename="study.pdf", page=1, text=excerpt)]
-    raw = asyncio.run(pipeline.generate(pipeline.ANSWER, {
-        "history": "[]", "sources": json.dumps(sources), "question": question, "query": question,
-    }))
+    async def progress(_):
+        pass
+
+    answer, citations = asyncio.run(pipeline.answer_from_evidence(question, question, [chunk], progress))
     if not expected:
-        assert raw == pipeline.INSUFFICIENT
+        assert (answer, citations) == (pipeline.INSUFFICIENT, [])
         return
-    answer, citations = pipeline.validate_answer(raw, [chunk])
     assert [source.excerpt for source in citations] == [excerpt]
     plain = " ".join(answer.replace("*", "").lower().split()).replace(" %", "%")
     for quantity in expected:

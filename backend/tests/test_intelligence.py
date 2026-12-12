@@ -261,7 +261,7 @@ def test_cosine_filter_scope_deduplication_and_context_budget(client, monkeypatc
     assert vectors.retrieve("maple", [second]) == []
 
 
-def test_chat_multi_document_citations_and_history_isolation(client, monkeypatch):
+def test_chat_multi_document_citations_and_history_isolation(client, monkeypatch, qa_classifier):
     ids = [
         add_doc(client, "A.pdf", "maple leaves"),
         add_doc(client, "B.pdf", "maple seeds"),

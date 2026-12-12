@@ -1,5 +1,6 @@
 import io
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +10,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app import db, main
+from app.agents import routing
 from app.core.config import settings
 from app.services import vectors
 
@@ -38,6 +40,13 @@ def pdf_bytes(*texts: str) -> bytes:
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
+
+
+@pytest.fixture
+def qa_classifier(monkeypatch):
+    classifier = AsyncMock(return_value=routing.Classification(intent="document_qa"))
+    monkeypatch.setattr(routing, "classify_intent", classifier)
+    return classifier
 
 
 @pytest.fixture

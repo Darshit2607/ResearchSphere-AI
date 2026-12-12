@@ -73,7 +73,7 @@ def test_input_errors_and_origin(client):
     assert client.get("/api/conversations/missing/messages").status_code == 404
 
 
-def test_chat_stream_persistence_history_and_citation_snapshot(client, monkeypatch):
+def test_chat_stream_persistence_history_and_citation_snapshot(client, monkeypatch, qa_classifier):
     identity = upload(client, "forest.pdf", pdf_bytes("maple seeds")).json()["id"]
     assert settled(client, identity)["status"] == "Ready"
     cid = client.post("/api/conversations", json={}).json()["id"]
@@ -90,12 +90,6 @@ def test_chat_stream_persistence_history_and_citation_snapshot(client, monkeypat
 
     monkeypatch.setattr(pipeline, "generate", generate)
     payload = {"question": "What maple material was found?", "document_ids": [identity]}
-    assert (
-        client.post(
-            url + "/messages", json={"question": "?", "document_ids": ["missing"]}
-        ).status_code
-        == 422
-    )
     events = [
         json.loads(line)
         for line in client.post(url + "/stream", json=payload).iter_lines()

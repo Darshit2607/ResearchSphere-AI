@@ -8,6 +8,15 @@ from app.agents.workflow import ResearchContext, ResearchInput, answer, research
 from app.core.errors import Problem
 from app.rag import pipeline
 from app.rag.ingestion import Chunk
+from app.services import documents
+
+pytestmark = pytest.mark.usefixtures("qa_classifier")
+
+
+@pytest.fixture(autouse=True)
+def ready_selection(monkeypatch):
+    # These graph unit tests supply synthetic ready IDs directly.
+    monkeypatch.setattr(documents, "ready_selection", lambda ids: ids)
 
 
 def passage(page):
@@ -33,7 +42,8 @@ def test_graph_retrieves_then_composes_from_ordered_evidence(monkeypatch):
             )
         ]
 
-    retrieval, generation = asyncio.run(transitions())
+    classification, retrieval, generation = asyncio.run(transitions())
+    assert classification["classify"]["intent"] == "document_qa"
     assert retrieval == {"retrieve": {
         "resolved_query": "What did study A report?", "retrieved_evidence": hits, "errors": [],
     }}
@@ -46,7 +56,7 @@ def test_graph_retrieves_then_composes_from_ordered_evidence(monkeypatch):
     assert generation["compose"]["generated_answer"] == "Its finding [2]."
     assert generation["compose"]["citations"] == [pipeline.source_for(2, hits[1])]
     assert [call.args[0] for call in progress.await_args_list] == [
-        "Searching your documents", "Reading sources and composing an answer",
+        "Understanding your question", "Searching your documents", "Reading sources and composing an answer",
     ]
 
 
@@ -63,7 +73,10 @@ def test_graph_abstains_on_missing_evidence_or_invalid_reference(monkeypatch, id
     assert retrieve.call_count == int(bool(ids))
     assert generate.await_count == int(bool(hits))
     assert state["retrieved_evidence"] == hits
-    assert state["generated_answer"] == pipeline.INSUFFICIENT
+    if ids:
+        assert state["generated_answer"] == pipeline.INSUFFICIENT
+    else:
+        assert "Select at least one ready document" in state["generated_answer"]
     assert state["citations"] == state["errors"] == []
 
 

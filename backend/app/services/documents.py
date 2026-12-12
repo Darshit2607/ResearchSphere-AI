@@ -19,6 +19,21 @@ from app.services import vectors
 index_lock = RLock()
 
 
+def ready_selection(requested: list[str] | None) -> list[str]:
+    """None selects the ready library. An empty or stale selection has no usable scope."""
+    if requested == []:
+        return []
+    query = select(Document.id).where(Document.status == "Ready", Document.deleting.is_(False))
+    if requested is not None:
+        query = query.where(Document.id.in_(requested))
+    with transaction() as session:
+        ready = list(session.scalars(query))
+    if requested is None:
+        return ready
+    # Keep order and duplicates for route validation. Never silently answer from a partial selection.
+    return requested if set(requested) == set(ready) else []
+
+
 def path_for(document_id: str) -> Path:
     # Only server-generated IDs from database rows reach the filesystem.
     return settings().upload_dir / f"{document_id}.pdf"

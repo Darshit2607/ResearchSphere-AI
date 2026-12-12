@@ -12,7 +12,7 @@ from app.services import chat
 from conftest import pdf_bytes, settled, upload
 
 
-def test_repeated_disconnect_during_response_write_releases_chat(client, monkeypatch):
+def test_repeated_disconnect_during_response_write_releases_chat(client, monkeypatch, qa_classifier):
     doc = upload(client, "maple.pdf", pdf_bytes("maple seeds")).json()["id"]
     assert settled(client, doc)["status"] == "Ready"
     cid = client.post("/api/conversations", json={}).json()["id"]

@@ -43,14 +43,6 @@ def require_conversation(session, identity: str) -> Conversation:
 def prepare(identity: str, question: Question):
     with transaction() as session:
         require_conversation(session, identity)
-        ready = select(Document.id).where(
-            Document.status == "Ready", Document.deleting.is_(False)
-        )
-        if question.document_ids:
-            ready = ready.where(Document.id.in_(question.document_ids))
-        ids = list(session.scalars(ready))
-        if question.document_ids and set(ids) != set(question.document_ids):
-            raise Problem(422, "Select documents that have finished processing.")
         recent = session.scalars(
             select(Message)
             .where(Message.conversation_id == identity)
@@ -65,7 +57,7 @@ def prepare(identity: str, question: Question):
             remaining -= len(content)
             if not remaining:
                 break
-    return history[::-1], ids
+    return history[::-1], question.document_ids
 
 
 async def run(identity, question, history, ids, progress) -> MessageView:

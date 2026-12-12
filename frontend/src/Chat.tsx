@@ -78,7 +78,7 @@ export default function ChatWorkspace({
   const [pending, setPending] = useState('')
   const [status, setStatus] = useState('')
   const [scope, setScope] = useState<string[] | null>(() => {
-    if (!id) return null
+    if (!id) return []
     try {
       const saved = JSON.parse(
         sessionStorage.getItem('rs-scope-' + id) || 'null',
@@ -147,7 +147,7 @@ export default function ChatWorkspace({
 
   async function ask() {
     const question = draft.trim()
-    if (!question || active.current || !selected.length || loading || loadError) return
+    if (!question || active.current || loading || loadError) return
     const abort = new AbortController()
     const turn = { controller: abort, token: crypto.randomUUID(), question }
     active.current = turn
@@ -166,15 +166,14 @@ export default function ChatWorkspace({
         identity.current = r.data.id
         changed()
       }
-      const selectedIds = scope === null ? null : selected.map((d) => d.id)
       sessionStorage.setItem(
         'rs-scope-' + identity.current,
-        JSON.stringify(selectedIds),
+        JSON.stringify(scope),
       )
       const result = await streamAnswer(
         identity.current,
         question,
-        selectedIds,
+        scope,
         abort.signal,
         (label) => { if (active.current === turn) setStatus(label) },
         turn.token,
@@ -229,7 +228,7 @@ export default function ChatWorkspace({
           disabled={!!pending}
         >
           <Layers3 size={16} />
-          {scope === null ? 'All documents' : selected.length + ' selected'}
+          {scope === null ? 'All documents' : scope.length ? selected.length + ' selected' : 'Select documents'}
           <ChevronDown size={14} />
         </button>
       </div>
@@ -248,13 +247,10 @@ export default function ChatWorkspace({
               <div className="assistant-symbol">
                 <Sparkles />
               </div>
-              <h2>Ask your documents</h2>
+              <h2>{selected.length ? 'Ask your documents' : 'Start a conversation'}</h2>
               <p>
-                {!docs.data
-                  ? 'Loading your library…'
-                  : ready.length
-                    ? 'Choose a question or write your own.'
-                    : 'Upload a text-based PDF to start a source-grounded conversation.'}
+                {selected.length ? 'Choose a question or write your own.'
+                  : 'Send a message, or select ready documents to ask about them.'}
               </p>
               {!ready.length ? (
                 <Link className="btn" to="/documents?upload=1">
@@ -392,7 +388,7 @@ export default function ChatWorkspace({
             <button
               className="send"
               disabled={
-                !draft.trim() || !selected.length || loading || !!loadError
+                !draft.trim() || loading || !!loadError
               }
               aria-label="Send question"
             >
@@ -431,7 +427,6 @@ export default function ChatWorkspace({
           <div className="dialog-actions">
             <button
               className="btn primary"
-              disabled={scope !== null && !selected.length}
               onClick={() => setPick(false)}
             >
               <Check size={15} />

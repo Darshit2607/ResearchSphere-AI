@@ -42,7 +42,7 @@ class Question(BaseModel):
     question: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
     ]
-    document_ids: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+    document_ids: list[str] | None = Field(default=None, max_length=1000)
 
 
 class Source(Record):

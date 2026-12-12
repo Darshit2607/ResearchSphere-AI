@@ -1,20 +1,24 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command
+from pydantic import ValidationError
 
+from app.agents import routing
 from app.core.errors import Problem
-from app.rag import pipeline
+from app.rag import intelligence, pipeline
 from app.rag.ingestion import Chunk
 from app.schemas import Source
+from app.services import documents
 
 
 class ResearchInput(TypedDict):
     query: str
-    document_ids: list[str]
+    document_ids: list[str] | None
     history: list[dict[str, str]]
 
 
@@ -24,6 +28,8 @@ class ResearchError(TypedDict):
 
 
 class ResearchState(ResearchInput, total=False):
+    intent: routing.Intent
+    summary_mode: intelligence.SummaryMode
     resolved_query: str
     retrieved_evidence: list[Chunk]
     citations: list[Source]
@@ -36,14 +42,26 @@ class ResearchContext:
     progress: Callable[[str], Awaitable[None]]
 
 
+async def classify(state: ResearchInput, runtime: Runtime[ResearchContext]):
+    await runtime.context.progress("Understanding your question")
+    decision = await routing.classify_intent(state["query"], state["history"])
+    return {"intent": decision.intent, "summary_mode": decision.summary_mode, "errors": []}
+
+
 async def retrieve(
     state: ResearchInput, runtime: Runtime[ResearchContext]
 ) -> Command[Literal["compose", "__end__"]]:
+    ids = documents.ready_selection(state["document_ids"])
+    if not ids:
+        return Command(goto=END, update={
+            "retrieved_evidence": [], "citations": [],
+            "generated_answer": "Select at least one ready document to answer this question.",
+        })
     try:
         query, evidence = await pipeline.retrieve_evidence(
             state["query"],
             state["history"],
-            state["document_ids"],
+            ids,
             runtime.context.progress,
         )
     except Problem as exc:
@@ -79,12 +97,81 @@ async def compose(state: ResearchState, runtime: Runtime[ResearchContext]):
     return {"generated_answer": text, "citations": citations}
 
 
+def cited_point(point: intelligence.Finding) -> str:
+    return point.text + " " + "".join(f"[{ref}]" for ref in point.refs)
+
+
+def report_answer(lines: list[str], sources: list[Source]):
+    text, citations = pipeline.validate_citations("\n".join(lines), sources)
+    return {"generated_answer": text, "citations": citations}
+
+
+async def summarize(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ids = documents.ready_selection(state["document_ids"])
+    if len(ids) != 1:
+        return {"generated_answer": "Select one ready document to summarize.", "citations": []}
+    await runtime.context.progress("Summarizing the selected document")
+    try:
+        report = await intelligence.summarize(ids[0], intelligence.SummaryRequest(mode=state["summary_mode"]))
+    except Problem as exc:
+        return {"errors": [ResearchError(status=exc.status, message=exc.message)]}
+    return report_answer([f"- {cited_point(p)}" for p in report.points], report.citations)
+
+
+async def compare(state: ResearchState, runtime: Runtime[ResearchContext]):
+    try:
+        request = intelligence.ComparisonRequest(document_ids=documents.ready_selection(state["document_ids"]))
+    except ValidationError:
+        return {"generated_answer": "Select 2 to 8 distinct ready documents to compare.", "citations": []}
+    await runtime.context.progress("Comparing the selected documents")
+    try:
+        report = await intelligence.compare(request)
+    except Problem as exc:
+        return {"errors": [ResearchError(status=exc.status, message=exc.message)]}
+    lines = []
+    for row in report.rows:
+        lines.append(f"\n**{row.parameter}**")
+        for doc in report.overviews:
+            points = row.cells[doc.document_id]
+            value = " ".join(cited_point(p) for p in points) or "Not reported"
+            lines.append(f"- {doc.name}: {value}")
+    for section in intelligence.ComparisonSections.model_fields:
+        points = getattr(report, section)
+        if points:
+            lines.append(f"\n**{section.replace('_', ' ').capitalize()}**")
+            lines.extend(f"- {cited_point(p)}" for p in points)
+    return report_answer(lines, report.citations)
+
+
+def assistant_message(state: ResearchState):
+    messages = {
+        "general_chat": "Hello! I can answer questions about your PDFs, summarize one document, "
+                        "or compare two to eight documents. What would you like to explore?",
+        "web_research": "Web research is not yet implemented. I can help you explore uploaded PDFs.",
+        "research_report": "Research report generation is not yet implemented. I can summarize or compare uploaded PDFs.",
+    }
+    return {"generated_answer": messages[state["intent"]], "citations": []}
+
+
 def _build_workflow():
     graph = StateGraph(ResearchState, input_schema=ResearchInput, context_schema=ResearchContext)
+    graph.add_node("classify", classify)
     graph.add_node("retrieve", retrieve)
     graph.add_node("compose", compose)
-    graph.add_edge(START, "retrieve")
-    graph.add_edge("compose", END)
+    graph.add_node("summarize", summarize)
+    graph.add_node("compare", compare)
+    graph.add_node("assistant_message", assistant_message)
+    graph.add_edge(START, "classify")
+    graph.add_conditional_edges("classify", itemgetter("intent"), {
+        "document_qa": "retrieve",
+        "summarization": "summarize",
+        "comparison": "compare",
+        "web_research": "assistant_message",
+        "research_report": "assistant_message",
+        "general_chat": "assistant_message",
+    })
+    for terminal in ("compose", "summarize", "compare", "assistant_message"):
+        graph.add_edge(terminal, END)
     return graph.compile()
 
 
@@ -94,7 +181,7 @@ research_workflow = _build_workflow()
 async def answer(
     question: str,
     history: list[dict[str, str]],
-    document_ids: list[str],
+    document_ids: list[str] | None,
     progress: Callable[[str], Awaitable[None]],
 ) -> tuple[str, list[Source]]:
     state = await research_workflow.ainvoke(

@@ -1,11 +1,13 @@
 # ResearchSphere AI
 
-A local research workspace for asking questions about PDFs and inspecting the pages behind each answer.
+ResearchSphere AI lets you ask questions, summarize a PDF and compare papers in one conversation. Open a numbered citation to inspect the original passage and page. The workspace stores PDFs, embeddings and conversations locally and uses Groq for intent classification and generation.
 
 | Release scope | Features |
 | --- | --- |
 | Phase 1 · Document workspace | PDF upload and indexing, processing status, dashboard, streamed chat progress, saved conversations, citation inspector and PDF preview |
 | Phase 2 · Document analysis | Document-scoped retrieval, cosine filtering and document-aware MMR, five cited summary modes, and side-by-side comparison across two to eight PDFs |
+| Phase 3.1 · LangGraph foundation | Typed research state, asynchronous retrieval and answer generation, cancellable chat turns |
+| Phase 3.2 · Intelligent query routing | Intent classification on every turn, route-specific document selection, conversational follow-ups, retrieval fallback and statement-level citation checks |
 
 ## Run on Windows
 
@@ -28,7 +30,7 @@ notepad .env
 
 Set `GROQ_API_KEY` in the file, save it, and start the API from the same directory. The library, dashboard, preview, and local indexing work without a key.
 
-**Upgrading a Phase 1 workspace.** Keep the existing backend working directory, `.env`, SQLite file, uploads and Chroma paths. Install the requirements in the existing virtual environment and restart the services. The new settings have defaults. The existing SQL tables and vector metadata are sufficient, so the upgrade needs no migration or re-indexing. NumPy, already used by the embedding stack, is now an explicit dependency for retrieval.
+**Upgrading an existing workspace.** Keep the backend working directory, `.env`, SQLite file, uploads and Chroma paths. Install the requirements in the existing virtual environment, run `npm.cmd ci` in `frontend/` and restart both services. Phase 3.2 uses the existing database schema and vector index.
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -46,10 +48,11 @@ Open the [workspace](http://127.0.0.1:5173) or the [interactive REST API](http:/
 
 ## First conversation
 
-1. Choose **Upload PDFs** on the dashboard. Drop one or more text-based PDFs into the upload area.
-2. Watch the document move through Pending and Processing to Ready. Failed items show the reason in the library.
-3. Open **New chat**. Choose **All documents** or select individual ready PDFs. Ask a question or use a suggestion generated from a document name.
-4. Open a numbered citation to read its saved excerpt, then choose **Open source page** to preview the PDF. Use **Conversation history** to reopen, rename, or delete a chat.
+1. Open **New chat** and ask “What can you do?” New chats start with no documents selected.
+2. To work with papers, choose **Upload PDFs** on the dashboard. Upload text-based PDFs and wait for **Ready**. Failed uploads show the reason in the library.
+3. In chat, open **Select documents** and choose one paper. Ask “How many students participated?”, then “How long did it last?” and “Summarize this paper in detail.”
+4. Select a second paper and ask “Compare these two papers.” Follow up with “How many students participated in each study?” to get a focused answer with per-study references when supported.
+5. Open a citation to read its saved excerpt, then choose **Open source page** to preview the PDF. Use **Conversation history** to reopen, rename or delete a chat.
 
 The dashboard counts current documents, indexed chunks, saved conversations, and successfully saved questions. Removing a document updates the index. Removing a conversation also removes its messages and citations.
 
@@ -63,11 +66,15 @@ flowchart LR
   API --> Worker[Single ingestion worker]
   Worker --> Embed[Sentence Transformers]
   Embed --> Index[(Persistent Chroma)]
-  API --> RAG[Conversational RAG]
+  API -->|Chat| Graph[LangGraph workflow]
+  Graph -->|Classify current request with bounded history| Groq[Groq chat model]
+  Graph -->|Document questions| RAG[Conversational RAG]
+  Graph -->|Summaries and comparisons| Intelligence[Document analysis]
+  Graph -->|Greetings and capability requests| Help[Workspace help and availability messages]
   RAG --> Embed
   RAG --> Index
-  RAG -->|"History for rewriting, excerpts for answers"| Groq[Groq chat model]
-  API --> Intelligence[Summary and comparison service]
+  RAG -->|"History for rewriting, excerpts for answers"| Groq
+  API -->|Dedicated analysis endpoints| Intelligence
   Intelligence -->|Read original indexed chunks| Index
   Intelligence -->|Bounded evidence batches| Groq
   Intelligence --> Checks[Pydantic and source validation]
@@ -82,11 +89,26 @@ flowchart LR
 
 **Ingestion.** PyPDF extracts each page separately. LangChain’s recursive character splitter keeps chunks on one page. Each chunk receives a stable document-and-index ID. A single background worker embeds batches with `all-MiniLM-L6-v2`. Startup resumes pending work and interrupted deletion. Search only includes ready documents.
 
+## Intelligent query routing
+
+Both chat endpoints run the same LangGraph workflow. Groq classifies the latest request using recent conversation history. Pydantic validates the intent and summary mode, then conditional edges select the workflow. A factual follow-up can switch from comparison back to document Q&A within the same conversation.
+
+| Intent | Ready PDFs required | Chat behavior |
+| --- | --- | --- |
+| `document_qa` | 1 or more | Retrieves passages from the selected PDFs and answers with page citations. |
+| `summarization` | Exactly 1 | Uses the requested summary mode, defaulting to a short overview. |
+| `comparison` | 2–8 distinct PDFs | Groups cited values by parameter and includes supported cross-document findings. The dedicated comparison page displays the table. |
+| `general_chat` | None | Responds to greetings, thanks and questions about the workspace with a brief guide to its features. |
+| `web_research` | None | Explains that web research is unavailable. |
+| `research_report` | None | Explains that research report generation is unavailable. |
+
+The graph checks document selection after classification. If the selection is empty, stale or unsuitable for a document task, chat asks you to select the required PDFs. **All ready documents** includes the entire ready library. If the classifier fails or returns invalid output, the graph falls back to document Q&A with the same selection.
+
 ## Conversational RAG
 
 ```mermaid
 flowchart TD
-  Q[Question + selected documents] --> H[Read recent conversation history]
+  Q[Document Q&A with ready PDFs] --> H[Read recent conversation history]
   H --> R[Resolve follow-up references if history exists]
   R --> E[Embed standalone search query]
   E --> V[Retrieve candidates within selected ready documents]
@@ -94,14 +116,16 @@ flowchart TD
   Filter --> Rank[Select top-k with MMR and a character budget]
   Rank --> P[Build prompt with numbered page excerpts]
   P --> L[ChatGroq via LangChain LCEL]
-  L --> C[Check citation numbers against retrieved chunks]
+  L --> C[Check citation IDs and placement against retrieved evidence]
   C --> M[Save question, answer and citation snapshots in one transaction]
   M --> UI[Display answer and clickable page references]
 ```
 
 The rewriter can resolve a phrase such as “its results” using previous turns. The answer model receives the original question, the resolved query and the retrieved passages. It can correct a contradicted assumption with a citation, including when a question asks why something happened. It must preserve source units such as percentages and percentage points. Numeric citations such as `【1】` are normalized to `[1]` before validation and display.
 
-If retrieval returns no evidence, the model abstains, or citation checks fail, the response explains that evidence is insufficient. Identifier validation establishes that a cited passage was retrieved. It cannot prove every claim follows from that passage.
+If a rewritten query misses any selected document, the retriever also tries the original question. It uses the original results only when they cover more distinct documents. Each search uses the same cosine cutoff, top-k and character budget.
+
+Document Q&A checks citation IDs against the retrieved excerpts and looks for references next to individual statements. For questions about each study, it also checks citation coverage across the documents represented in the evidence. If the IDs are valid but placement or coverage fails, the model gets one more attempt using the same evidence. Missing evidence, invalid references or a failed retry produce the insufficient-evidence response.
 
 The browser receives live progress records followed by the validated answer. Text is buffered until citation validation is complete. Stopping the stream cancels pending generation where supported. Completed turns are saved atomically. Interrupted or failed generations can be retried. An in-flight provider request may still incur usage.
 
@@ -128,6 +152,8 @@ backend/
     models.py            Documents, conversations, messages, citations
     schemas.py           Request and response validation
     api/routes.py        HTTP endpoints and streaming transport
+    agents/routing.py    Groq intent classifier and validated summary mode
+    agents/workflow.py   Typed state, conditional LangGraph edges and chat responses
     rag/ingestion.py     PDF extraction and page-preserving splitting
     rag/pipeline.py      Query rewriting, evidence prompts and citation checks
     rag/intelligence.py  Hierarchical summarization, comparisons and report schemas
@@ -143,6 +169,7 @@ frontend/
     Intelligence.tsx     Summary and comparison views
     SourceDetails.tsx    Shared citation inspector and PDF preview
   public/                Workspace identity
+  tests/                 Playwright checks for document selection and cancellation
   vite.config.ts         Loopback development server and API proxy
 ```
 
@@ -152,7 +179,7 @@ Copy `backend/.env.example` to `backend/.env`. Paths are relative to the backend
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GROQ_API_KEY` | empty | Credential for answers, follow-up rewriting, summaries and comparisons |
+| `GROQ_API_KEY` | empty | Credential for intent classification, answers, follow-up rewriting, summaries and comparisons |
 | `GROQ_MODEL` | `openai/gpt-oss-20b` | Groq chat model ID |
 | `DATABASE_URL` | `sqlite:///./researchsphere.db` | SQLAlchemy connection |
 | `CHROMA_DB_PATH` | `./storage/chroma` | Persistent vector index |
@@ -193,7 +220,7 @@ All paths below start with `/api`. Interactive request and response schemas are 
 | POST | `/conversations/{id}/messages` | Return one complete, validated assistant message |
 | POST | `/conversations/{id}/stream` | Stream newline-delimited JSON progress and final result |
 
-Both send routes accept `{"question":"What was measured?","document_ids":null}`. Use a nonempty array of document IDs to restrict retrieval. The browser uploads each selected file separately so one rejected file does not discard accepted uploads. A duplicate returns 409, an oversized file 413, and a non-PDF 415. Validation errors return 422. HTTP errors use an `error` string. Once streaming starts, failures are reported in a terminal `error` event with a status and message. Provider throttling uses 429.
+Both send routes accept `{"question":"What was measured?","document_ids":null}`. An empty array selects no documents. A nonempty array selects specific documents. Omitting the field or passing `null` selects all ready documents. The chat classifies the message before checking whether its intent requires documents. The browser uploads each selected file separately so one rejected file does not discard accepted uploads. A duplicate returns 409, an oversized file 413, and a non-PDF 415. Validation errors return 422. HTTP errors use an `error` string. Once streaming starts, failures are reported in a terminal `error` event with a status and message. Provider throttling uses 429.
 
 Summary mode accepts `short` (default), `detailed`, `key_findings`, `concepts` or `conclusions`. Points have `text` and integer `refs` matching entries in `citations`. The intelligence endpoints return 404 for a missing document, 409 for a document that is not ready, 422 for invalid selections, 502 for an invalid model response, and 503 for missing configuration or an unavailable index.
 
@@ -211,7 +238,15 @@ npm.cmd ls --depth=0
 
 The default suite generates test PDFs, uses isolated SQLite databases and Chroma collections, and substitutes deterministic embeddings and provider responses. It covers ingestion, scoped retrieval, summaries, comparisons, citation validation and streamed chat persistence. The frontend build type-checks TypeScript and writes the production bundle to `frontend/dist/`.
 
-For the full suite, run the following in `backend/` with a configured Groq key and access to the embedding model. Live tests send fictional study excerpts and test questions to Groq. The end-to-end case checks a cited correction to 120 students in a fresh conversation and after two unsupported questions. To replay another copy of the same fictional Study A fixture, set `STUDY_A_TEST_PDF` to its local path before running the suite.
+For the browser regressions, run these commands in `frontend/` with Microsoft Edge installed. The tests start a local Vite server and mock API responses to exercise empty selections, cancellation and immediate retries.
+
+```powershell
+$env:PLAYWRIGHT_CHANNEL = "msedge"
+npm.cmd test
+Remove-Item Env:PLAYWRIGHT_CHANNEL
+```
+
+For the full backend suite, run the following in `backend/` with a Groq key and access to the embedding model. Live checks cover all six intents, false-premise corrections, numerical units, contradictory findings and the five-turn conversation above. They send test questions and excerpts to Groq. The tests generate fictional PDFs by default. Set `STUDY_A_TEST_PDF` and `STUDY_B_TEST_PDF` to local copies of the corresponding fictional fixtures to replay those files.
 
 ```powershell
 $env:RUN_LIVE_RAG_TESTS = "1"
@@ -219,9 +254,9 @@ $env:RUN_LIVE_RAG_TESTS = "1"
 Remove-Item Env:RUN_LIVE_RAG_TESTS
 ```
 
-### Manual Phase 2 checks
+### Manual document and chat checks
 
-1. Upload two text PDFs with a shared topic and distinct findings. Wait for **Ready**. Use **New chat → All documents** to clear the all-documents checkbox, select one PDF and ask about its finding. Inspect the citation name and page. Ask a follow-up such as “How was that measured?” and verify the selected scope is retained. Open a second chat to check that its history starts empty.
+1. Upload two text PDFs with a shared topic and distinct findings. Wait for **Ready**. In **New chat → Select documents**, select one PDF and ask about its finding. Inspect the citation name and page. Ask a follow-up such as “How was that measured?” and verify the selected scope is retained. Open a second chat to check that its history starts empty.
 2. Select both PDFs and ask about their findings together. Check that each reference opens the correct excerpt. Switch back to **All ready documents** and ask about an unrelated subject. When no passage qualifies, the assistant should explain that evidence is insufficient.
 3. Open **Documents → Summarize** on a ready PDF. Generate each of the five formats. Inspect a reference and open its PDF page. Repeat with a long PDF containing relevant material on later pages to exercise hierarchical reduction.
 4. Open **Compare documents**. Select two PDFs and inspect the same parameter across both columns. Open a citation in each column and check its document and page. Look for “Not reported” where only one source supplies a value. Add more PDFs and scroll the table horizontally. Check the sections below the table, including whether the sources actually support any reported contradiction.
@@ -232,7 +267,8 @@ Remove-Item Env:RUN_LIVE_RAG_TESTS
 
 - The application is a single-user loopback workspace. It uses one API process with an in-process indexing worker. Keep the UI and API bound to loopback. Public or shared deployment requires authentication and per-user storage isolation.
 - PDFs and vectors reside locally. Ingestion runs locally. Chat sends questions, bounded history and selected passages to Groq. Summarization and comparison send the selected documents' indexed text in batches and may use multiple quota-counted requests.
-- Generated reports live in the page until the selection changes or the page closes. Chat history is stored in SQLite. Chat selection is remembered per conversation in the current browser tab. Hierarchical summaries can omit details. Inspect the original cited page to assess whether a claim follows from the passage. The configured Groq model must support JSON object output for reports.
+- The dedicated summary and comparison pages keep results until the selection changes or the page closes. Chat saves completed turns, including summaries and comparisons, in SQLite. The current browser tab remembers each conversation's document selection.
+- Classification adds a Groq request to each chat turn. The configured model must support JSON object output for routing and document analysis. Hierarchical summaries can omit details. Comparisons ask the model to reserve contradictions for incompatible claims under comparable conditions.
 - Text extraction supports text layers. Scanned PDFs need OCR first. Encrypted files need an unlocked copy. PDF preview and page navigation depend on the browser’s PDF viewer.
 - Global top-k retrieval can omit a selected document or a relevant passage. A valid citation ID identifies a retrieved excerpt, but the reader must still check whether it supports the claim. Saved chat excerpts remain available after deleting a PDF. Back up the database, uploads and Chroma directory together while the application is stopped.
 - SQLite is the tested application database. A PostgreSQL deployment would require a driver, a data migration and validation.

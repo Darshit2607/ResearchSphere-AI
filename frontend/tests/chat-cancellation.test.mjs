@@ -3,7 +3,7 @@ import test from 'node:test'
 import { chromium } from 'playwright'
 import { createServer } from 'vite'
 
-test('stop twice, retry immediately, and ignore late stream events', async (t) => {
+async function openChatPage(t) {
   const server = await createServer({
     cacheDir: 'node_modules/.vite-browser-tests',
     server: { host: '127.0.0.1', port: 5183, strictPort: false },
@@ -13,6 +13,11 @@ test('stop twice, retry immediately, and ignore late stream events', async (t) =
   const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL })
   t.after(() => browser.close())
   const page = await browser.newPage()
+  return { page, base: server.resolvedUrls.local[0] }
+}
+
+test('stop twice, retry immediately, and ignore late stream events', async (t) => {
+  const { page, base } = await openChatPage(t)
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname
     const body = path === '/api/documents'
@@ -44,7 +49,7 @@ test('stop twice, retry immediately, and ignore late stream events', async (t) =
       return Promise.resolve(new Response(body))
     }
   })
-  await page.goto(server.resolvedUrls.local[0] + 'chat/same-chat')
+  await page.goto(base + 'chat/same-chat')
   const input = page.getByRole('textbox', { name: 'Your question' })
   const send = page.getByRole('button', { name: 'Send question' })
   const stop = page.getByRole('button', { name: 'Stop generation' })
@@ -87,4 +92,46 @@ test('stop twice, retry immediately, and ignore late stream events', async (t) =
   assert.equal(await stop.count(), 0)
   await input.fill('Another question')
   assert.equal(await send.isEnabled(), true)
+})
+
+test('new chat can send with no documents and the picker accepts an empty selection', async (t) => {
+  const { page, base } = await openChatPage(t)
+  let loadLibrary
+  const library = new Promise((resolve) => { loadLibrary = resolve })
+  const choices = []
+  const history = []
+  await page.route('**/api/**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (path === '/api/documents') {
+      await library
+      return route.fulfill({ json: [{ id: 'doc', name: 'study.pdf', status: 'Ready' }] })
+    }
+    if (path === '/api/conversations' && request.method() === 'POST') {
+      return route.fulfill({ json: { id: 'new-chat' } })
+    }
+    if (path.endsWith('/stream')) {
+      const { document_ids, question } = request.postDataJSON()
+      choices.push(document_ids)
+      const message = { id: history.length + 2, role: 'assistant', content: 'Hello!', citations: [], created_at: '' }
+      history.push({ ...message, id: message.id - 1, role: 'user', content: question }, message)
+      return route.fulfill({ contentType: 'application/x-ndjson', body: JSON.stringify({ type: 'answer', message }) + '\n' })
+    }
+    return route.fulfill({ json: path.endsWith('/messages') ? history : [] })
+  })
+  await page.goto(base + 'chat')
+  const input = page.getByRole('textbox', { name: 'Your question' })
+  await input.fill('Hello')
+  await page.getByRole('button', { name: 'Send question' }).click()
+  await page.waitForURL('**/chat/new-chat')
+  assert.deepEqual(choices, [[]])
+  loadLibrary()
+  await page.getByRole('button', { name: 'Select documents' }).click()
+  await page.getByRole('checkbox', { name: 'study.pdf' }).check()
+  await page.getByRole('checkbox', { name: 'study.pdf' }).uncheck()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await input.fill('Thanks')
+  await input.press('Enter')
+  await page.locator('.message.assistant').nth(1).waitFor()
+  assert.deepEqual(choices, [[], []])
 })
