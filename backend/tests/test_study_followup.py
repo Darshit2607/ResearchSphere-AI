@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import pytest
 from groq import RateLimitError
 
 from app.agents import routing
+from app.agents.workflow import ResearchContext, research_workflow
 from app.rag import intelligence, pipeline
 from app.services import vectors
 from app.services.vectors import embed as production_embed
@@ -19,6 +21,13 @@ QUESTIONS = (
     "Summarize this research paper in detail.",
     "Compare these two research papers.",
     "How many students participated in each study?",
+)
+
+ANALYTICAL = (
+    "How do the research methodologies, sample sizes and limitations affect confidence in the reported results?",
+    "Evaluate the effectiveness of AI tutors, including implementation costs and long-term outcomes.",
+    "Based on both studies, should universities replace traditional teaching methods with AI tutors? "
+    "Explain the benefits, risks and limitations.",
 )
 
 
@@ -46,6 +55,67 @@ def study_pdf(study):
         ),
     }
     return pdf_bytes(*(f"AI Tutors in Education: Study {study}. {page}" for page in pages[study]))
+
+
+def check_analysis(index, state, ids):
+    assert not state["errors"], state["errors"]
+    assert state["intent"] == "document_research"
+    assert 2 <= len(state["subqueries"]) <= 5
+    hits = state["retrieved_evidence"]
+    sources = state["citations"]
+    text = state["generated_answer"]
+    plain = text.casefold().replace("‑", "-")
+    assert {s.document_id for s in sources} == set(ids), (state["research_refs"], text)
+    for s in sources:
+        assert s == pipeline.source_for(s.ref, hits[s.ref - 1])
+        assert f"[{s.ref}]" in text
+    supported = text.split("\n\nI couldn’t resolve")[0]
+    assert pipeline.validate_answer(supported, hits) == (supported, sources)
+    if index == 0:
+        for doc, count in zip(ids, ("120", "200")):
+            assert any(count in line and any(
+                s.document_id == doc and s.page == 1 and f"[{s.ref}]" in line for s in sources
+            ) for line in text.splitlines()), text
+        assert {s.document_id for s in sources if s.page == 3} == set(ids), text
+        assert "couldn’t resolve" not in plain, text
+    elif index == 1:
+        for doc, score in zip(ids, ("18", "6")):
+            assert any(re.search(rf"\b{score}\b", line) and any(
+                s.document_id == doc and s.page == 2 and f"[{s.ref}]" in line for s in sources
+            ) for line in text.splitlines()), text
+        _, separator, gaps = plain.partition("couldn’t resolve")
+        assert separator and "cost" in gaps and re.search(r"long[- ]term", gaps), text
+    else:
+        assert {s.document_id for s in sources if s.page == 3} == set(ids), text
+        assert re.search(r"replac|supplement|complement|substitut|augment", plain), text
+        assert re.search(r"limit|single|short|preparation", plain), text
+        assert "cost" not in plain, text
+
+
+@pytest.mark.skipif(os.getenv("RUN_LIVE_RAG_TESTS") != "1", reason="Real embeddings and Groq")
+def test_live_study_research(client, monkeypatch, live_quota_backoff):
+    monkeypatch.setattr(vectors, "embed", production_embed)
+    vectors._model()
+    ids = []
+    for study in ("A", "B"):
+        doc = upload(client, f"study_{study.lower()}.pdf", study_pdf(study)).json()["id"]
+        assert settled(client, doc)["status"] == "Ready"
+        ids.append(doc)
+
+    async def progress(_):
+        pass
+
+    async def conversation():
+        history = []
+        for index, question in enumerate(ANALYTICAL):
+            state = await research_workflow.ainvoke(
+                dict(query=question, document_ids=ids, history=history), context=ResearchContext(progress),
+            )
+            check_analysis(index, state, ids)
+            history.extend([dict(role="user", content=question),
+                            dict(role="assistant", content=state["generated_answer"])])
+
+    asyncio.run(conversation())
 
 
 def exercise_conversation(client, monkeypatch):

@@ -8,7 +8,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from app.agents import routing
+from app.agents import document_research, routing
 from app.core.errors import Problem
 from app.rag import intelligence, pipeline
 from app.rag.ingestion import Chunk
@@ -30,6 +30,9 @@ class ResearchError(TypedDict):
 class ResearchState(ResearchInput, total=False):
     intent: routing.Intent
     summary_mode: intelligence.SummaryMode
+    ready_document_ids: list[str]
+    subqueries: list[str]
+    research_refs: dict[str, list[int]]
     resolved_query: str
     retrieved_evidence: list[Chunk]
     citations: list[Source]
@@ -48,21 +51,45 @@ async def classify(state: ResearchInput, runtime: Runtime[ResearchContext]):
     return {"intent": decision.intent, "summary_mode": decision.summary_mode, "errors": []}
 
 
-async def retrieve(
-    state: ResearchInput, runtime: Runtime[ResearchContext]
-) -> Command[Literal["compose", "__end__"]]:
+def no_documents():
+    return Command(goto=END, update={
+        "retrieved_evidence": [], "citations": [],
+        "generated_answer": "Select at least one ready document to answer this question.",
+    })
+
+
+async def decompose(
+    state: ResearchState, runtime: Runtime[ResearchContext]
+) -> Command[Literal["retrieve", "__end__"]]:
     ids = documents.ready_selection(state["document_ids"])
     if not ids:
-        return Command(goto=END, update={
-            "retrieved_evidence": [], "citations": [],
-            "generated_answer": "Select at least one ready document to answer this question.",
-        })
+        return no_documents()
+    await runtime.context.progress("Breaking down your research question")
     try:
+        questions = await document_research.decompose(state["query"], state["history"])
+    except Problem as exc:
+        return Command(goto=END, update={"errors": [ResearchError(status=exc.status, message=exc.message)]})
+    # Pin the validated selection even if the ready library changes during generation.
+    # An invalid decomposition takes the existing single-question path.
+    return Command(goto="retrieve", update={"ready_document_ids": ids, "subqueries": questions})
+
+
+async def retrieve(
+    state: ResearchState, runtime: Runtime[ResearchContext]
+) -> Command[Literal["compose", "__end__"]]:
+    ids = state.get("ready_document_ids")
+    if ids is None:
+        ids = documents.ready_selection(state["document_ids"])
+    if not ids:
+        return no_documents()
+    try:
+        if state.get("subqueries"):
+            evidence, refs = await document_research.collect(state["subqueries"], ids, runtime.context.progress)
+            return Command(goto="compose", update={
+                "resolved_query": state["query"], "retrieved_evidence": evidence, "research_refs": refs,
+            })
         query, evidence = await pipeline.retrieve_evidence(
-            state["query"],
-            state["history"],
-            ids,
-            runtime.context.progress,
+            state["query"], state["history"], ids, runtime.context.progress,
         )
     except Problem as exc:
         return Command(
@@ -87,6 +114,7 @@ async def compose(state: ResearchState, runtime: Runtime[ResearchContext]):
             state["resolved_query"],
             state["retrieved_evidence"],
             runtime.context.progress,
+            research_refs=state.get("research_refs"),
         )
     except Problem as exc:
         return {
@@ -156,6 +184,7 @@ def assistant_message(state: ResearchState):
 def _build_workflow():
     graph = StateGraph(ResearchState, input_schema=ResearchInput, context_schema=ResearchContext)
     graph.add_node("classify", classify)
+    graph.add_node("decompose", decompose)
     graph.add_node("retrieve", retrieve)
     graph.add_node("compose", compose)
     graph.add_node("summarize", summarize)
@@ -164,6 +193,7 @@ def _build_workflow():
     graph.add_edge(START, "classify")
     graph.add_conditional_edges("classify", itemgetter("intent"), {
         "document_qa": "retrieve",
+        "document_research": "decompose",
         "summarization": "summarize",
         "comparison": "compare",
         "web_research": "assistant_message",

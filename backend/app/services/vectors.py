@@ -63,7 +63,7 @@ def remove(document_id: str):
     collection().delete(where={"document_id": document_id})
 
 
-def retrieve(query: str, document_ids: list[str]) -> list[Chunk]:
+def retrieve(query: str, document_ids: list[str], *, prior_ids: frozenset[str] = frozenset()) -> list[Chunk]:
     if not document_ids:
         return []
     config = settings()
@@ -113,6 +113,10 @@ def retrieve(query: str, document_ids: list[str]) -> list[Chunk]:
         def mmr_score(i: int) -> float:
             chosen = chosen_by_document.get(metadata[i]["document_id"])
             redundancy = float(np.max(matrix[chosen] @ matrix[i])) if chosen else 0.0
+            # Keep the closest match for each search. For the remaining slots
+            # an exact chunk already collected this turn is maximally redundant.
+            if hits["ids"][0][i] in prior_ids:
+                redundancy = 1.0
             return weight * (1 - distances[i]) - (1 - weight) * redundancy
 
     chunks = []

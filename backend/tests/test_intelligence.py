@@ -333,7 +333,7 @@ def test_mmr_weight_changes_second_result(client, monkeypatch):
     ]
 
 
-def test_irrelevant_question_abstains_without_model_call(client, monkeypatch):
+def test_irrelevant_question_abstains_without_model_call(client, monkeypatch, qa_classifier):
     doc = add_doc(client, "maple.pdf", "maple seeds")
     cid = client.post("/api/conversations", json={}).json()["id"]
     model = AsyncMock(side_effect=AssertionError("Model called without evidence"))

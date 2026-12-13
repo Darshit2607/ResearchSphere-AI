@@ -9,7 +9,8 @@ from app.rag import pipeline
 from app.rag.intelligence import SummaryMode
 
 Intent = Literal[
-    "document_qa", "summarization", "comparison", "web_research", "research_report", "general_chat"
+    "document_qa", "document_research", "summarization", "comparison",
+    "web_research", "research_report", "general_chat"
 ]
 
 
@@ -27,13 +28,20 @@ PROMPT = ChatPromptTemplate.from_messages([
      "determines the task; a prior summary or comparison does not make a factual follow-up one. "
      "document_qa: factual questions, questions about details, and follow-ups such as "
      "'how many?', 'what about the second study?', or 'why?'. This is the default even for "
-     "unrelated factual questions. Questions comparing groups within one study are document_qa. "
+     "unrelated factual questions. A bare topic or keyword with a question mark is a document "
+     "lookup, even with no history. Simple lookups, including counts for each study or results for "
+     "different groups within one study, stay document_qa even when several values are requested. "
+     "document_research: a complex analytical question about the uploaded documents requiring "
+     "synthesis of multiple lines of evidence, such as 'How do the sample, study design and "
+     "limitations affect confidence in the reported gains?' Use this for evaluating evidence "
+     "or explaining relationships, not ordinary lookups, whole-document summaries, direct "
+     "side-by-side comparisons, web searches or requests to produce a research report. "
      "summarization: a request for a document overview, key findings, important concepts or "
      "conclusions as a whole. Choose the requested summary_mode; default to short. "
      "comparison: a request to compare different documents side by side or contrast their findings. "
      "web_research: an explicit request to look things up online or search external sources. "
      "research_report: a request to create a research report. "
-     "general_chat: greetings, thanks and questions about what this assistant can do. "
+     "general_chat: only greetings, thanks and questions about what this assistant can do. "
      "Classify by intent even when the selection is insufficient. Do not answer the question."),
     ("human", "Conversation history (JSON): {history}\nCurrent request: {query}"),
 ])

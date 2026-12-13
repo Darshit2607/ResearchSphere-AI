@@ -1,6 +1,6 @@
 # ResearchSphere AI
 
-ResearchSphere AI lets you ask questions, summarize a PDF and compare papers in one conversation. Open a numbered citation to inspect the original passage and page. The workspace stores PDFs, embeddings and conversations locally and uses Groq for intent classification and generation.
+ResearchSphere AI lets you ask factual questions, analyze evidence across PDFs, summarize a document and compare papers in one conversation. Open a numbered citation to inspect the original passage and page. The workspace stores PDFs, embeddings and conversations locally and uses Groq for intent classification and generation.
 
 | Release scope | Features |
 | --- | --- |
@@ -8,6 +8,7 @@ ResearchSphere AI lets you ask questions, summarize a PDF and compare papers in 
 | Phase 2 · Document analysis | Document-scoped retrieval, cosine filtering and document-aware MMR, five cited summary modes, and side-by-side comparison across two to eight PDFs |
 | Phase 3.1 · LangGraph foundation | Typed research state, asynchronous retrieval and answer generation, cancellable chat turns |
 | Phase 3.2 · Intelligent query routing | Intent classification on every turn, route-specific document selection, conversational follow-ups, retrieval fallback and statement-level citation checks |
+| Phase 3.3 · Document Research Agent | Multiple focused searches for analytical questions, deduplicated evidence, cited synthesis and explicit evidence gaps |
 
 ## Run on Windows
 
@@ -30,7 +31,7 @@ notepad .env
 
 Set `GROQ_API_KEY` in the file, save it, and start the API from the same directory. The library, dashboard, preview, and local indexing work without a key.
 
-**Upgrading an existing workspace.** Keep the backend working directory, `.env`, SQLite file, uploads and Chroma paths. Install the requirements in the existing virtual environment, run `npm.cmd ci` in `frontend/` and restart both services. Phase 3.2 uses the existing database schema and vector index.
+**Upgrading an existing workspace.** Keep the backend working directory, `.env`, SQLite file, uploads and Chroma paths. Install the requirements in the existing virtual environment, run `npm.cmd ci` in `frontend/` and restart both services. Phase 3.3 uses the existing database schema and vector index.
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -69,6 +70,9 @@ flowchart LR
   API -->|Chat| Graph[LangGraph workflow]
   Graph -->|Classify current request with bounded history| Groq[Groq chat model]
   Graph -->|Document questions| RAG[Conversational RAG]
+  Graph -->|Analytical questions| Research[Document Research Agent]
+  Research -->|Decompose the question| Groq
+  Research -->|Focused searches and combined evidence| RAG
   Graph -->|Summaries and comparisons| Intelligence[Document analysis]
   Graph -->|Greetings and capability requests| Help[Workspace help and availability messages]
   RAG --> Embed
@@ -78,6 +82,7 @@ flowchart LR
   Intelligence -->|Read original indexed chunks| Index
   Intelligence -->|Bounded evidence batches| Groq
   Intelligence --> Checks[Pydantic and source validation]
+  RAG --> Checks
   Checks --> UI
 ```
 
@@ -96,6 +101,7 @@ Both chat endpoints run the same LangGraph workflow. Groq classifies the latest 
 | Intent | Ready PDFs required | Chat behavior |
 | --- | --- | --- |
 | `document_qa` | 1 or more | Retrieves passages from the selected PDFs and answers with page citations. |
+| `document_research` | 1 or more | Investigates several aspects of an analytical question, combines cited findings and identifies unresolved aspects. |
 | `summarization` | Exactly 1 | Uses the requested summary mode, defaulting to a short overview. |
 | `comparison` | 2–8 distinct PDFs | Groups cited values by parameter and includes supported cross-document findings. The dedicated comparison page displays the table. |
 | `general_chat` | None | Responds to greetings, thanks and questions about the workspace with a brief guide to its features. |
@@ -131,6 +137,29 @@ The browser receives live progress records followed by the validated answer. Tex
 
 The retriever requests up to four times the configured top-k across the selected documents. Lower cosine distance means closer embeddings. After the distance cutoff and text deduplication, maximum marginal relevance (MMR) takes the closest passage first. It then balances relevance against similarity to passages already chosen from the same document. The top-k limit and excerpt character budget apply across all selected documents. Setting the MMR weight to 1 gives relevance ordering.
 
+## Document Research Agent
+
+Select one or more ready PDFs and ask an analytical question in chat. For example, “How do the study designs, sample sizes and limitations affect confidence in the reported results?” The classifier can route this to `document_research`. A factual follow-up such as “How many students participated in each study?” uses `document_qa`.
+
+### Workflow
+
+1. **Decompose the question.** LangGraph checks which selected documents are ready and keeps that selection for the turn. Groq proposes short search phrases and Pydantic validates them. For likely follow-ups, decomposition can use the last two messages. If the phrases are invalid, the workflow falls back to ordinary Q&A over the same selection.
+2. **Search the selected PDFs.** The agent runs each search sequentially without a separate rewrite. Each search keeps its closest qualifying passage. With MMR enabled, later slots favor new evidence by penalizing exact chunks already retrieved during the turn.
+3. **Combine evidence.** The agent interleaves the ranked results, removes duplicate passages within each document and assigns shared reference numbers. It retains the filename, document ID, page and excerpt for the citation inspector.
+4. **Synthesize and validate.** Groq returns structured claims, supporting reference IDs and unresolved aspects. The server checks citations before displaying the answer. If the PDFs report test scores but omit costs, the answer can cite the scores and list costs as unresolved. If no supported answer passes validation, chat reports insufficient evidence.
+
+### Resource limits
+
+| Resource | Limit per research turn |
+| --- | --- |
+| Searches | 2–5 focused searches in one pass, one per validated phrase |
+| Passages per search | `RETRIEVAL_TOP_K` (default 4) across the selected PDFs, subject to `RETRIEVAL_MAX_DISTANCE` (default 0.75) |
+| Combined evidence | At most 12 unique passages and `RETRIEVAL_CONTEXT_CHARS` excerpt characters (default 6,000) across all searches |
+| Groq calls | Normally three for classification, decomposition and synthesis. At most one additional synthesis attempt uses the same evidence. |
+| Structured answer | Up to 16 claims of up to 600 characters each |
+
+Call counts cover the multi-query path. A fallback to conversational Q&A can add a history rewrite, and provider retries can add network requests. **Stop Generation** cancels pending work and prevents later searches from starting. A local search already running may finish in the background.
+
 ## Summaries and comparisons
 
 **Summaries** reads a ready document in page order and produces a short summary, detailed summary, key findings, important concepts, or main conclusions. Important concepts pairs each distinct concept name with a concise, cited explanation. The library's summarize action opens the page with that PDF selected.
@@ -153,6 +182,7 @@ backend/
     schemas.py           Request and response validation
     api/routes.py        HTTP endpoints and streaming transport
     agents/routing.py    Groq intent classifier and validated summary mode
+    agents/document_research.py   Query decomposition, sequential searches and evidence aggregation
     agents/workflow.py   Typed state, conditional LangGraph edges and chat responses
     rag/ingestion.py     PDF extraction and page-preserving splitting
     rag/pipeline.py      Query rewriting, evidence prompts and citation checks
@@ -246,7 +276,7 @@ npm.cmd test
 Remove-Item Env:PLAYWRIGHT_CHANNEL
 ```
 
-For the full backend suite, run the following in `backend/` with a Groq key and access to the embedding model. Live checks cover all six intents, false-premise corrections, numerical units, contradictory findings and the five-turn conversation above. They send test questions and excerpts to Groq. The tests generate fictional PDFs by default. Set `STUDY_A_TEST_PDF` and `STUDY_B_TEST_PDF` to local copies of the corresponding fictional fixtures to replay those files.
+For the full backend suite, run the following in `backend/` with a Groq key and access to the embedding model. Live checks cover all seven intents, false-premise corrections, numerical units, contradictory findings and conversational follow-ups. The research regression asks three questions about study design, effectiveness and teaching recommendations. It checks citations from both studies and flags missing costs and long-term outcomes. Live tests send test questions and excerpts to Groq. The tests generate fictional PDFs by default. Set `STUDY_A_TEST_PDF` and `STUDY_B_TEST_PDF` to local copies of the corresponding fictional fixtures to replay those files.
 
 ```powershell
 $env:RUN_LIVE_RAG_TESTS = "1"
@@ -269,6 +299,7 @@ Remove-Item Env:RUN_LIVE_RAG_TESTS
 - PDFs and vectors reside locally. Ingestion runs locally. Chat sends questions, bounded history and selected passages to Groq. Summarization and comparison send the selected documents' indexed text in batches and may use multiple quota-counted requests.
 - The dedicated summary and comparison pages keep results until the selection changes or the page closes. Chat saves completed turns, including summaries and comparisons, in SQLite. The current browser tab remembers each conversation's document selection.
 - Classification adds a Groq request to each chat turn. The configured model must support JSON object output for routing and document analysis. Hierarchical summaries can omit details. Comparisons ask the model to reserve contradictions for incompatible claims under comparable conditions.
+- The Document Research Agent searches only the selected PDFs in one pass. It does not browse the web, plan additional searches, generate standalone research reports or independently verify conclusions. Search phrases can vary between runs. An unresolved aspect means the retrieved evidence did not establish an answer, even if a relevant passage exists elsewhere in a PDF.
 - Text extraction supports text layers. Scanned PDFs need OCR first. Encrypted files need an unlocked copy. PDF preview and page navigation depend on the browser’s PDF viewer.
 - Global top-k retrieval can omit a selected document or a relevant passage. A valid citation ID identifies a retrieved excerpt, but the reader must still check whether it supports the claim. Saved chat excerpts remain available after deleting a PDF. Back up the database, uploads and Chroma directory together while the application is stopped.
 - SQLite is the tested application database. A PostgreSQL deployment would require a driver, a data migration and validation.
