@@ -53,9 +53,18 @@ class Source(Record):
     excerpt: str
 
 
+class WebSource(Record):
+    ref: int
+    name: str
+    url: str
+    excerpt: str
+    document_id: None = None
+    page: None = None
+
+
 class MessageView(Record):
     id: int
     role: str
     content: str
     created_at: datetime
-    citations: list[Source]
+    citations: list[Source | WebSource]

@@ -13,10 +13,22 @@ export type Doc = {
 export type Chat = { id: string; title: string; updated_at: string }
 export type Source = {
   ref: number
-  document_id: string | null
   name: string
-  page: number
   excerpt: string
+} & (
+  | { document_id: string | null; page: number; url?: never }
+  | { document_id: null; page: null; url: string }
+)
+
+export function webLink(source: Source) {
+  if (!source.url) return
+  try {
+    const url = new URL(source.url)
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password)
+      return url
+  } catch {
+    return undefined
+  }
 }
 export type Message = {
   id: number

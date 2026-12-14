@@ -37,9 +37,16 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(10))
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
-    citations: Mapped[list["Citation"]] = relationship(
+    pdf_citations: Mapped[list["Citation"]] = relationship(
         order_by="Citation.ref", lazy="selectin"
     )
+    web_citations: Mapped[list["WebCitation"]] = relationship(
+        order_by="WebCitation.ref", lazy="selectin"
+    )
+
+    @property
+    def citations(self):
+        return self.web_citations or self.pdf_citations
 
 
 class Citation(Base):
@@ -55,4 +62,17 @@ class Citation(Base):
     )
     name: Mapped[str] = mapped_column(String(200))
     page: Mapped[int]
+    excerpt: Mapped[str] = mapped_column(Text)
+
+
+class WebCitation(Base):
+    """Independent snapshots so existing PDF rows keep their required page numbers."""
+    __tablename__ = "web_citations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    message_id: Mapped[int] = mapped_column(
+        ForeignKey("messages.id", ondelete="CASCADE"), index=True
+    )
+    ref: Mapped[int]
+    name: Mapped[str] = mapped_column(Text)
+    url: Mapped[str] = mapped_column(Text)
     excerpt: Mapped[str] = mapped_column(Text)

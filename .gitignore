@@ -16,6 +16,10 @@ htmlcov/
 *.py[cod]
 *.db*
 *.sqlite*
+backup/
+backups/
+*.bak
+*.backup
 *.pdf
 backend/storage/
 uploads/

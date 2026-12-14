@@ -3,18 +3,22 @@ import json
 import os
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import SecretStr
 
-from app.agents import routing
+from app.agents import routing, web_research
 from app.agents.workflow import ResearchContext, research_workflow
 from app.core.config import settings
+from app.core.errors import Problem
 from app.rag import intelligence, pipeline
 from app.rag.ingestion import Chunk
 from app.services import documents
 from conftest import pdf_bytes, settled, upload
+
+WEB_QUESTION = "Search the web for the difference between LangChain and LangGraph."
 
 
 def run_graph(query, ids, history=None):
@@ -45,6 +49,71 @@ def test_classifier_schema_and_safe_fallback(monkeypatch, output):
     assert state["citations"] == [] and state["errors"] == []
 
 
+@pytest.mark.parametrize("ids", [[], ["a", "b"]])
+@pytest.mark.parametrize("failure", [Problem(429, "Rate limited"), TimeoutError()])
+def test_explicit_web_request_bypasses_unavailable_classifier_twice(monkeypatch, ids, failure):
+    classifier = Mock(side_effect=failure)
+    resolve = Mock(side_effect=AssertionError("Unexpected document access"))
+    web = AsyncMock(return_value=("Web answer", []))
+    monkeypatch.setattr(pipeline, "chat_model", classifier)
+    monkeypatch.setattr(documents, "ready_selection", resolve)
+    monkeypatch.setattr(web_research, "answer", web)
+    history = [{"role": "user", "content": WEB_QUESTION},
+               {"role": "assistant", "content": "Select at least one ready document to answer this question."}]
+    for previous in ([], history):
+        state = run_graph(WEB_QUESTION, ids, previous)
+        assert state["intent"] == "web_research" and state["generated_answer"] == "Web answer"
+    assert web.await_count == 2
+    classifier.assert_not_called()
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [
+    "  Could you please SEARCH   THE WEB for Python releases?",
+    "Please search online for recent papers.",
+    "Look on the web for recent papers.",
+    "Use the internet to find the current release.",
+    "Search the internet for LangGraph.",
+    "Web search: recent RAG research",
+    "Look up the latest Python release online.",
+])
+def test_explicit_web_commands_skip_classification(monkeypatch, query):
+    model = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(pipeline, "chat_model", model)
+    assert asyncio.run(routing.classify_intent(query, [])).intent == "web_research"
+    model.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [
+    "What does the PDF say about web search?",
+    "Do not search the web. Summarize what the document says.",
+    "Search the selected documents for LangGraph.",
+    "Search the web section of the uploaded PDF.",
+    "Find where the PDF says to search online.",
+])
+def test_web_mentions_do_not_bypass_document_routing(monkeypatch, query):
+    model = Mock(side_effect=Problem(429, "Rate limited"))
+    monkeypatch.setattr(pipeline, "chat_model", model)
+    history = [{"role": "user", "content": WEB_QUESTION}]
+    assert asyncio.run(routing.classify_intent(query, history)).intent == "document_qa"
+    model.assert_called_once()
+
+
+def test_groq_rate_limit_during_web_planning_reaches_user(monkeypatch):
+    monkeypatch.setattr(settings(), "groq_api_key", SecretStr("test-only"))
+    monkeypatch.setattr(settings(), "tavily_api_key", SecretStr("test-only"))
+    response = httpx.Response(429, request=httpx.Request("POST", "https://example.org"))
+    provider = AsyncMock(side_effect=pipeline.RateLimitError("private detail", response=response, body=None))
+    monkeypatch.setattr(pipeline.ChatGroq, "_agenerate", provider)
+    search = AsyncMock()
+    monkeypatch.setattr(web_research, "search", search)
+    state = run_graph(WEB_QUESTION, [])
+    assert state["intent"] == "web_research" and not state.get("generated_answer")
+    assert state["errors"] == [{"status": 429, "message": "Groq rate limit reached. Wait a moment and try again."}]
+    provider.assert_awaited_once()
+    search.assert_not_awaited()
+
+
 def test_classifier_outage_still_allows_grounded_document_answer(monkeypatch):
     monkeypatch.setattr(documents, "ready_selection", lambda ids: ids)
     monkeypatch.setattr(pipeline, "chat_model", Mock(side_effect=TimeoutError()))
@@ -62,11 +131,12 @@ def test_classifier_outage_still_allows_grounded_document_answer(monkeypatch):
     ("summarization", [], "Select one"), ("summarization", ["a", "b"], "Select one"),
     ("comparison", ["a"], "Select 2 to 8"), ("comparison", ["a", "a"], "distinct"),
     ("comparison", list("abcdefghi"), "Select 2 to 8"),
-    ("web_research", [], "Web research is not yet implemented"),
+    ("web_research", [], "TAVILY_API_KEY"),
     ("research_report", [], "Research report generation is not yet implemented"),
     ("general_chat", [], "I can answer questions"),
 ])
 def test_routes_without_document_processing(monkeypatch, intent, ids, fragment):
+    monkeypatch.setattr(settings(), "tavily_api_key", SecretStr(""))
     resolve = Mock(side_effect=lambda ids: ids)
     monkeypatch.setattr(documents, "ready_selection", resolve)
     monkeypatch.setattr(routing, "classify_intent", AsyncMock(return_value=routing.Classification(intent=intent)))
@@ -148,6 +218,7 @@ def test_comparison_validates_explicit_ids_before_analysis(client, monkeypatch):
 
 @pytest.mark.parametrize("endpoint", ["messages", "stream"])
 def test_new_chat_routes_before_requiring_ready_documents(client, monkeypatch, endpoint):
+    monkeypatch.setattr(settings(), "tavily_api_key", SecretStr(""))
     ready = upload(client, "ready.pdf", pdf_bytes("maple seeds")).json()["id"]
     assert settled(client, ready)["status"] == "Ready"
     failed = upload(client, "empty.pdf", pdf_bytes("")).json()["id"]
@@ -163,7 +234,7 @@ def test_new_chat_routes_before_requiring_ready_documents(client, monkeypatch, e
 
     cases = [
         ("general_chat", [], "I can answer questions"),
-        ("web_research", [failed], "Web research is not yet implemented"),
+        ("web_research", [failed], "TAVILY_API_KEY"),
         ("research_report", ["deleted"], "Research report generation is not yet implemented"),
         ("document_qa", [], "Select at least one ready document"),
         ("document_qa", [ready, failed], "Select at least one ready document"),

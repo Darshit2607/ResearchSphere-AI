@@ -9,8 +9,8 @@ from app.agents.workflow import answer
 from app.core.config import settings
 from app.core.errors import Problem
 from app.db import transaction, utcnow
-from app.models import Citation, Conversation, Document, Message
-from app.schemas import MessageView, Question
+from app.models import Citation, Conversation, Document, Message, WebCitation
+from app.schemas import MessageView, Question, WebSource
 
 
 @dataclass
@@ -54,6 +54,8 @@ def prepare(identity: str, question: Question):
         for message in recent:
             content = message.content[-remaining:]
             history.append(dict(role=message.role, content=content))
+            if message.web_citations:
+                history[-1]["source"] = "web"
             remaining -= len(content)
             if not remaining:
                 break
@@ -73,9 +75,12 @@ async def run(identity, question, history, ids, progress) -> MessageView:
         assistant = Message(conversation_id=identity, role="assistant", content=text)
         session.add(assistant)
         for source in sources:
+            if isinstance(source, WebSource):
+                assistant.web_citations.append(WebCitation(**source.model_dump(exclude_none=True)))
+                continue
             record = source.model_dump()
-            if not session.get(Document, source.document_id):
+            if source.document_id and not session.get(Document, source.document_id):
                 record["document_id"] = None
-            assistant.citations.append(Citation(**record))
+            assistant.pdf_citations.append(Citation(**record))
         session.flush()
         return MessageView.model_validate(assistant)

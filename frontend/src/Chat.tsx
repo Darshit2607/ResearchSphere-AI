@@ -10,6 +10,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  ExternalLink,
   FileText,
   Layers3,
   LoaderCircle,
@@ -25,6 +26,7 @@ import {
   type Source,
   errorText,
   streamAnswer,
+  webLink,
 } from './api'
 import { Modal, ProblemBox, Skeleton, useResource } from './ui'
 import SourceDetails from './SourceDetails'
@@ -310,15 +312,30 @@ export default function ChatWorkspace({
               </div>
               {m.role === 'assistant' && (
                 <div className="source-footer">
-                  {m.citations.map((s) => (
-                    <button
-                      className="source-chip"
-                      key={s.ref}
-                      onClick={() => setSource(s)}
-                    >
-                      <BookOpen size={12} />[{s.ref}] {s.name} · p. {s.page}
-                    </button>
-                  ))}
+                  {m.citations.map((s) => {
+                    const link = webLink(s)
+                    return link ? (
+                      <a
+                        className="source-chip"
+                        key={s.ref}
+                        href={link.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={s.name}
+                      >
+                        <ExternalLink size={12} />[{s.ref}] {link.hostname}
+                      </a>
+                    ) : (
+                      <button
+                        className="source-chip"
+                        key={s.ref}
+                        onClick={() => setSource(s)}
+                      >
+                        <BookOpen size={12} />[{s.ref}] {s.name}
+                        {s.page !== null && ' · p. ' + s.page}
+                      </button>
+                    )
+                  })}
                   <button
                     className="icon"
                     aria-label="Copy answer"
@@ -361,7 +378,7 @@ export default function ChatWorkspace({
             rows={2}
             aria-label="Your question"
             maxLength={4000}
-            placeholder="Ask a question about your documents…"
+            placeholder="Ask about your documents or request a web search…"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {

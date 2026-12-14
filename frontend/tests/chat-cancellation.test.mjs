@@ -16,6 +16,36 @@ async function openChatPage(t) {
   return { page, base: server.resolvedUrls.local[0] }
 }
 
+test('web references reopen saved excerpts and link only to safe source URLs', async (t) => {
+  const { page, base } = await openChatPage(t)
+  const url = 'https://example.org/study?year=2025'
+  const source = {
+    ref: 1, document_id: null, page: null, name: 'Maple report',
+    excerpt: 'Maple trees were surveyed.', url,
+  }
+  const messages = [
+    { id: 1, role: 'assistant', content: 'Trees [1].', citations: [source] },
+    { id: 2, role: 'assistant', content: 'Unsafe [2].',
+      citations: [{ ...source, ref: 2, name: 'Unsafe', url: 'javascript:alert(1)' }] },
+    { id: 3, role: 'assistant', content: 'PDF [3].',
+      citations: [{ ref: 3, document_id: null, page: 7, name: 'old.pdf', excerpt: 'Saved page.' }] },
+  ]
+  await page.route('**/api/**', (route) =>
+    route.fulfill({ json: route.request().url().endsWith('/messages') ? messages : [] }),
+  )
+  await page.goto(base + 'chat/saved')
+  const link = page.getByRole('link', { name: '[1] example.org' })
+  assert.equal(await link.getAttribute('href'), url)
+  assert.equal(await link.getAttribute('target'), '_blank')
+  assert.match(await link.getAttribute('rel'), /noreferrer/)
+  assert.equal(await page.locator('a.source-chip').count(), 1)
+  assert.equal(await page.getByText('[3] old.pdf · p. 7', { exact: true }).count(), 1)
+  await page.getByRole('button', { name: '[1]', exact: true }).click()
+  await page.getByText('Maple trees were surveyed.', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('link', { name: 'Open web source' }).getAttribute('href'), url)
+  assert.equal(await page.getByText('Original document removed').count(), 0)
+})
+
 test('stop twice, retry immediately, and ignore late stream events', async (t) => {
   const { page, base } = await openChatPage(t)
   await page.route('**/api/**', async (route) => {

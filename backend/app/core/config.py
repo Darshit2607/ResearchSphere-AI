@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     chroma_db_path: Path = Path("storage/chroma")
     upload_dir: Path = Path("storage/uploads")
     groq_api_key: SecretStr = SecretStr("")
+    tavily_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-20b"
     embedding_model: str = "all-MiniLM-L6-v2"
     chunk_size: int = Field(500, ge=32, le=8000)

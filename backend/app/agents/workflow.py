@@ -8,11 +8,11 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from app.agents import document_research, routing
+from app.agents import document_research, routing, web_research
 from app.core.errors import Problem
 from app.rag import intelligence, pipeline
 from app.rag.ingestion import Chunk
-from app.schemas import Source
+from app.schemas import Source, WebSource
 from app.services import documents
 
 
@@ -35,7 +35,7 @@ class ResearchState(ResearchInput, total=False):
     research_refs: dict[str, list[int]]
     resolved_query: str
     retrieved_evidence: list[Chunk]
-    citations: list[Source]
+    citations: list[Source | WebSource]
     generated_answer: str | None
     errors: list[ResearchError]
 
@@ -171,11 +171,19 @@ async def compare(state: ResearchState, runtime: Runtime[ResearchContext]):
     return report_answer(lines, report.citations)
 
 
+async def research_web(state: ResearchState, runtime: Runtime[ResearchContext]):
+    try:
+        context = routing.web_context(state["query"], state["history"])
+        text, citations = await web_research.answer(state["query"], runtime.context.progress, context)
+    except Problem as exc:
+        return {"errors": [ResearchError(status=exc.status, message=exc.message)]}
+    return {"generated_answer": text, "citations": citations}
+
+
 def assistant_message(state: ResearchState):
     messages = {
         "general_chat": "Hello! I can answer questions about your PDFs, summarize one document, "
-                        "or compare two to eight documents. What would you like to explore?",
-        "web_research": "Web research is not yet implemented. I can help you explore uploaded PDFs.",
+                        "compare two to eight documents, or search the web when you ask. What would you like to explore?",
         "research_report": "Research report generation is not yet implemented. I can summarize or compare uploaded PDFs.",
     }
     return {"generated_answer": messages[state["intent"]], "citations": []}
@@ -189,6 +197,7 @@ def _build_workflow():
     graph.add_node("compose", compose)
     graph.add_node("summarize", summarize)
     graph.add_node("compare", compare)
+    graph.add_node("research_web", research_web)
     graph.add_node("assistant_message", assistant_message)
     graph.add_edge(START, "classify")
     graph.add_conditional_edges("classify", itemgetter("intent"), {
@@ -196,11 +205,11 @@ def _build_workflow():
         "document_research": "decompose",
         "summarization": "summarize",
         "comparison": "compare",
-        "web_research": "assistant_message",
+        "web_research": "research_web",
         "research_report": "assistant_message",
         "general_chat": "assistant_message",
     })
-    for terminal in ("compose", "summarize", "compare", "assistant_message"):
+    for terminal in ("compose", "summarize", "compare", "research_web", "assistant_message"):
         graph.add_edge(terminal, END)
     return graph.compile()
 
@@ -213,7 +222,7 @@ async def answer(
     history: list[dict[str, str]],
     document_ids: list[str] | None,
     progress: Callable[[str], Awaitable[None]],
-) -> tuple[str, list[Source]]:
+) -> tuple[str, list[Source | WebSource]]:
     state = await research_workflow.ainvoke(
         ResearchInput(query=question, document_ids=document_ids, history=history),
         context=ResearchContext(progress),

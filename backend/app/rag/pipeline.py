@@ -1,7 +1,8 @@
 import asyncio
 import json
 import re
-from typing import Annotated
+from collections.abc import Sequence
+from typing import Annotated, TypeVar
 
 from groq import APIConnectionError, APIStatusError, RateLimitError
 from langchain_core.output_parsers import StrOutputParser
@@ -13,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from app.core.config import settings
 from app.core.errors import Problem
 from app.rag.ingestion import Chunk
-from app.schemas import Source
+from app.schemas import Source, WebSource
 from app.services import vectors
 
 INSUFFICIENT = (
@@ -156,9 +157,9 @@ def validate_answer(text: str, chunks: list[Chunk], *, per_document: bool = Fals
     return answer, sources
 
 
-def claims_are_cited(text: str, sources: list[Source], per_document: bool) -> bool:
+def claims_are_cited(text: str, sources: Sequence[Source | WebSource], per_document: bool) -> bool:
     by_ref = {s.ref: s for s in sources}
-    filenames = {s.name.casefold() for s in sources}
+    filenames = {s.name.casefold() for s in sources if isinstance(s, Source)}
     covered = set()
     for line in text.splitlines():
         if not line.strip():
@@ -181,7 +182,10 @@ def claims_are_cited(text: str, sources: list[Source], per_document: bool) -> bo
     return not per_document or covered == {s.document_id for s in sources}
 
 
-def validate_citations(text: str, sources: list[Source]) -> tuple[str, list[Source]]:
+CitationSource = TypeVar("CitationSource", Source, WebSource)
+
+
+def validate_citations(text: str, sources: list[CitationSource]) -> tuple[str, list[CitationSource]]:
     if not text or text == INSUFFICIENT:
         return INSUFFICIENT, []
     # Normalize the delimiters only; the ID inside must still pass every check below.
@@ -220,19 +224,23 @@ async def retrieve_evidence(
     return query, hits
 
 
+def render_claims(claims: list[ResearchClaim]) -> str:
+    # Render only explicit model references. All IDs and statements still go
+    # through the same citation checks as ordinary Q&A.
+    lines = [
+        f"- {claim.text.rstrip('.')} " + "".join(f"[{ref}]" for ref in claim.refs) + "."
+        for claim in claims
+    ]
+    return "\n".join(lines)
+
+
 async def research_draft(prompt, values, aspects: list[str]) -> tuple[str, set[str]]:
     model = chat_model().with_structured_output(ResearchDraft, method="json_mode", include_raw=True)
     result = await invoke(prompt | model, values)
     draft = result["parsed"]
     if draft is None or any(n > len(aspects) for n in draft.missing):
         return "", set()
-    # Render only explicit model references. All IDs and statements still go
-    # through the same citation checks as ordinary Q&A.
-    lines = [
-        f"- {claim.text.rstrip('.')} " + "".join(f"[{ref}]" for ref in claim.refs) + "."
-        for claim in draft.claims
-    ]
-    return "\n".join(lines) or INSUFFICIENT, {aspects[n - 1] for n in draft.missing}
+    return render_claims(draft.claims) or INSUFFICIENT, {aspects[n - 1] for n in draft.missing}
 
 
 async def answer_from_evidence(
